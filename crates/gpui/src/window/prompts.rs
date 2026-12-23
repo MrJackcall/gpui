@@ -76,6 +76,7 @@ impl PromptHandle {
         RenderablePromptHandle {
             _response_subscription: response_subscription,
             view: prompt_view,
+            a11y_nodes: Vec::new(),
             previous_focus,
             sender: self.sender,
         }
@@ -86,6 +87,8 @@ impl PromptHandle {
 pub struct RenderablePromptHandle {
     _response_subscription: Subscription,
     pub(super) view: Rc<AnyView>,
+    // A replacement starts with no actionable nodes, even if it reuses the view.
+    pub(super) a11y_nodes: Vec<accesskit::NodeId>,
     previous_focus: Option<FocusHandle>,
     sender: oneshot::Sender<usize>,
 }
@@ -779,6 +782,163 @@ mod tests {
         hover(20., cx);
         assert!(cx.debug_bounds("prompt").is_some());
         assert!(cx.debug_bounds("beneath").is_none());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn click_accessible_button(label: &str, window: &mut Window, cx: &mut App) {
+        let update = window.last_a11y_tree_update().unwrap();
+        let (id, _) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap();
+        let request = accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: update.tree_id,
+            target_node: *id,
+            data: None,
+        };
+        window.handle_a11y_action(request, cx);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn prompt_blocks_accessibility_actions_on_the_window_beneath(cx: &mut TestAppContext) {
+        use accesskit::Action;
+
+        struct View(Rc<Cell<usize>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let button = |name: &'static str| {
+                    let clicks = self.0.clone();
+                    div()
+                        .id(name)
+                        .size_full()
+                        .role(Role::Button)
+                        .aria_label(name)
+                        .on_a11y_action(Action::Click, move |_, _, _| clicks.set(clicks.get() + 1))
+                };
+                div()
+                    .size_full()
+                    .child(button("With hitbox").on_click(|_, _, _| panic!("unexpected click")))
+                    .child(button("Without hitbox").absolute().top_0().left_0())
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| View(clicks.clone()));
+        cx.simulate_accessibility_activation();
+        let click_beneath = |window: &mut Window, cx: &mut App| {
+            window.draw(cx).clear(cx);
+            click_accessible_button("With hitbox", window, cx);
+            click_accessible_button("Without hitbox", window, cx);
+        };
+        cx.update(click_beneath);
+        assert_eq!(clicks.get(), 2);
+
+        let mut answer = cx.update(|window, cx| {
+            cx.set_prompt_builder(fallback_prompt_renderer);
+            window.prompt(PromptLevel::Info, "message", None, &["Cancel"], cx)
+        });
+        cx.run_until_parked();
+        cx.update(click_beneath);
+        assert_eq!(clicks.get(), 2);
+        assert_eq!(answer.try_recv(), Ok(None));
+
+        cx.update(|window, cx| click_accessible_button("Cancel", window, cx));
+        assert_eq!(answer.try_recv(), Ok(Some(0)));
+        cx.update(click_beneath);
+        assert_eq!(clicks.get(), 4);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn show_step_prompt(
+        cx: &mut crate::VisualTestContext,
+        after_replace: fn(&mut Window, &mut App),
+    ) -> Rc<Cell<usize>> {
+        struct Step {
+            focus: FocusHandle,
+            steps: Rc<Cell<usize>>,
+            after_replace: fn(&mut Window, &mut App),
+        }
+
+        impl EventEmitter<PromptResponse> for Step {}
+
+        impl Focusable for Step {
+            fn focus_handle(&self, _: &App) -> FocusHandle {
+                self.focus.clone()
+            }
+        }
+
+        impl Render for Step {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let steps = self.steps.clone();
+                let current = steps.get();
+                let after_replace = self.after_replace;
+                div().track_focus(&self.focus).child(crate::deferred(
+                    div()
+                        .id("next")
+                        .role(Role::Button)
+                        .aria_label("Next")
+                        .on_a11y_action(accesskit::Action::Click, move |_, window, cx| {
+                            assert_eq!(steps.get(), current, "stale listener after redraw");
+                            steps.set(current + 1);
+                            drop(window.prompt(PromptLevel::Info, "Step", None, &["Next"], cx));
+                            after_replace(window, cx);
+                        })
+                        .on_a11y_action(accesskit::Action::Click, |_, _, _| {
+                            panic!("second listener ran after its prompt was replaced")
+                        }),
+                ))
+            }
+        }
+
+        let steps = Rc::new(Cell::new(0));
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            let step = cx.new(|cx| Step {
+                focus: cx.focus_handle(),
+                steps: steps.clone(),
+                after_replace,
+            });
+            cx.set_prompt_builder(move |_, _, _, _, handle, window, cx| {
+                handle.with_view(step.clone(), window, cx)
+            });
+            drop(window.prompt(PromptLevel::Info, "Step", None, &["Next"], cx));
+        });
+        cx.run_until_parked();
+        steps
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn prompt_blocks_accessibility_actions_on_a_replaced_prompt(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let steps = show_step_prompt(cx, |_, _| {});
+        cx.update(|window, cx| {
+            click_accessible_button("Next", window, cx);
+            // The view is reused, but the new prompt has not been drawn yet.
+            click_accessible_button("Next", window, cx);
+            assert_eq!(steps.get(), 1);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| click_accessible_button("Next", window, cx));
+        assert_eq!(steps.get(), 2);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn prompt_blocks_accessibility_actions_on_a_replaced_prompt_after_redraw(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let steps = show_step_prompt(cx, |window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| {
+            click_accessible_button("Next", window, cx);
+            click_accessible_button("Next", window, cx);
+        });
+        assert_eq!(steps.get(), 2);
     }
 
     #[gpui::test]

@@ -5334,8 +5334,10 @@ impl Window {
         let mut prompt_element = None;
         let mut active_drag_element = None;
         let mut tooltip_element = None;
-        if let Some(prompt) = self.prompt.take() {
-            let mut element = prompt.view.as_ref().clone().into_any_element();
+        if let Some(prompt) = &self.prompt {
+            let view = prompt.view.clone();
+            let first_node = self.a11y.nodes.completed_node_ids().len();
+            let mut element = view.as_ref().clone().into_any_element();
             let prompt_layout_id = element.request_layout(self, cx);
             self.layout_engine
                 .as_mut()
@@ -5343,9 +5345,18 @@ impl Window {
                 .stretch_auto_size_to_fill(prompt_layout_id, root_size, scale_factor);
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
             prompt_element = Some(element);
-            self.prompt = Some(prompt);
+            self.prepaint_deferred_draws(overlay_deferred_start, cx);
+
+            if self.a11y.is_active()
+                && let Some(prompt) = &mut self.prompt
+                && Rc::ptr_eq(&prompt.view, &view)
+            {
+                prompt.a11y_nodes.clear();
+                prompt
+                    .a11y_nodes
+                    .extend(self.a11y.nodes.completed_node_ids().skip(first_node));
+            }
         }
-        self.prepaint_deferred_draws(overlay_deferred_start, cx);
 
         // The preview follows the pointer, so it goes above the prompt.
         let drag_deferred_start = self.rendered_frame.active_deferred_draws.len();
@@ -9488,7 +9499,11 @@ impl Window {
         let (sender, receiver) = oneshot::channel();
         let handle = PromptHandle::new(sender);
         let handle = (prompt_builder)(level, message, detail, answers, handle, self, cx);
-        drop(self.prompt.replace(handle));
+        // A replacement can keep the same focus, so focus alone may not request
+        // the frame that registers the new prompt's accessibility nodes.
+        if self.prompt.replace(handle).is_some() && !self.invalidator.is_dirty() {
+            self.mark_dirty();
+        }
         receiver
     }
 
@@ -9817,6 +9832,14 @@ impl Window {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+        // Explicit listeners can act without a hitbox. Reject background requests before
+        // dispatching listeners or synthesizing a click that might answer the prompt.
+        if let Some(prompt) = &self.prompt
+            && !prompt.a11y_nodes.contains(&request.target_node)
+        {
+            return;
+        }
+
         let has_listener = self
             .a11y
             .action_listeners
@@ -9838,11 +9861,22 @@ impl Window {
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
         if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
+            let prompt = self.prompt.as_ref().map(|prompt| prompt.view.clone());
             let extra_data = request.data.as_ref();
             let mut matched = false;
             for (action, listener) in &mut listeners {
                 if *action == requested_action {
                     listener(extra_data, self, cx);
+                    // A listener can replace the prompt and even redraw it with the
+                    // same node ID. Don't run or restore the old listeners over it.
+                    let same_prompt = match (&prompt, &self.prompt) {
+                        (Some(view), Some(current)) => Rc::ptr_eq(view, &current.view),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !same_prompt {
+                        return;
+                    }
                     matched = true;
                 }
             }

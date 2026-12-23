@@ -910,6 +910,11 @@ impl A11yNodeBuilder {
         self.focus_inherited = false;
     }
 
+    /// Nodes completed in prepaint order, including synthetic children.
+    pub(super) fn completed_node_ids(&self) -> impl ExactSizeIterator<Item = NodeId> {
+        self.all_nodes.iter().map(|(id, _)| *id)
+    }
+
     /// Returns whether a node with the given ID has been pushed in this frame.
     pub(crate) fn has_node(&self, id: NodeId) -> bool {
         id == ROOT_NODE_ID || self.seen_ids.contains(&id)
